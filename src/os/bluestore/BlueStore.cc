@@ -132,12 +132,19 @@ const string PREFIX_DEFERRED = "L";    // id -> deferred_transaction_t
 const string PREFIX_ALLOC = "B";       // u64 offset -> u64 length (freelist)
 const string PREFIX_ALLOC_BITMAP = "b";// (see BitmapFreelistManager)
 const string PREFIX_SHARED_BLOB = "X"; // u64 SB id -> shared_blob_t
+const string PREFIX_ZERO_MAP = "Y";    // u64 nid + u32 shard offset -> bitmap shard
 
 #ifdef HAVE_LIBZBD
 const string PREFIX_ZONED_FM_META = "Z";  // (see ZonedFreelistManager)
 const string PREFIX_ZONED_FM_INFO = "z";  // (see ZonedFreelistManager)
 const string PREFIX_ZONED_CL_INFO = "G";  // (per-zone cleaner metadata)
 #endif
+
+static constexpr uint32_t BLUESTORE_ZERO_MAP_GRANULARITY = 4096;
+static constexpr uint32_t BLUESTORE_ZERO_MAP_SHARD_BYTES = 4096;
+static constexpr uint64_t BLUESTORE_ZERO_MAP_SHARD_COVERAGE =
+  uint64_t(BLUESTORE_ZERO_MAP_GRANULARITY) *
+  BLUESTORE_ZERO_MAP_SHARD_BYTES * 8;
 
 const string BLUESTORE_GLOBAL_STATFS_KEY = "bluestore_statfs";
 
@@ -347,6 +354,20 @@ static int get_key_shared_blob(const string& key, uint64_t *sbid)
     return -1;
   _key_decode_u64(p, sbid);
   return 0;
+}
+
+static void get_zero_map_key(uint64_t nid, uint32_t offset, string *key)
+{
+  key->clear();
+  _key_encode_u64(nid, key);
+  _key_encode_u32(offset, key);
+}
+
+static bool zero_map_shard_is_empty(const std::string& shard)
+{
+  return std::all_of(shard.begin(), shard.end(), [](unsigned char c) {
+    return c == 0;
+  });
 }
 
 template<typename S>
@@ -3785,6 +3806,312 @@ void BlueStore::Onode::dump(Formatter* f) const
 {
   onode.dump(f);
   extent_map.dump(f);
+}
+
+void BlueStore::_zero_map_load(OnodeRef& o)
+{
+  if (o->zero_map.loaded) {
+    return;
+  }
+  o->zero_map.loaded = true;
+  if (o->onode.zero_map_shards.empty()) {
+    return;
+  }
+
+  string key;
+  for (const auto& shard_info : o->onode.zero_map_shards) {
+    bufferlist bl;
+    get_zero_map_key(o->onode.nid, shard_info.offset, &key);
+    int r = db->get(PREFIX_ZERO_MAP, key, &bl);
+    ceph_assert(r >= 0);
+
+    std::string shard(BLUESTORE_ZERO_MAP_SHARD_BYTES, '\0');
+    auto copy_len = std::min<size_t>(bl.length(), shard.size());
+    auto it = bl.cbegin();
+    it.copy(copy_len, shard.data());
+    o->zero_map.shards[shard_info.offset] = std::move(shard);
+  }
+}
+
+void BlueStore::_zero_map_set(OnodeRef& o, uint64_t offset, size_t length)
+{
+  if (length == 0) {
+    return;
+  }
+
+  _zero_map_load(o);
+  uint64_t start = p2roundup(offset, (uint64_t)BLUESTORE_ZERO_MAP_GRANULARITY);
+  uint64_t end = p2align(offset + length,
+			 (uint64_t)BLUESTORE_ZERO_MAP_GRANULARITY);
+  if (start >= end) {
+    return;
+  }
+
+  for (uint64_t pos = start; pos < end; pos += BLUESTORE_ZERO_MAP_GRANULARITY) {
+    uint32_t shard_offset = p2align(pos, BLUESTORE_ZERO_MAP_SHARD_COVERAGE);
+    auto [it, inserted] = o->zero_map.shards.try_emplace(
+      shard_offset, BLUESTORE_ZERO_MAP_SHARD_BYTES, '\0');
+    uint32_t bit = (pos - shard_offset) / BLUESTORE_ZERO_MAP_GRANULARITY;
+    auto& byte = it->second[bit / 8];
+    byte = static_cast<char>(
+      static_cast<unsigned char>(byte) | (1u << (bit % 8)));
+  }
+  o->zero_map.dirty = true;
+}
+
+void BlueStore::_zero_map_clear(OnodeRef& o, uint64_t offset, size_t length)
+{
+  if (length == 0) {
+    return;
+  }
+
+  _zero_map_load(o);
+  if (o->zero_map.shards.empty()) {
+    return;
+  }
+
+  uint64_t end = offset + length;
+  uint64_t start = p2align(offset, (uint64_t)BLUESTORE_ZERO_MAP_GRANULARITY);
+  uint64_t clear_end = p2roundup(end,
+				 (uint64_t)BLUESTORE_ZERO_MAP_GRANULARITY);
+  std::set<uint32_t> touched;
+  for (uint64_t pos = start; pos < clear_end; pos += BLUESTORE_ZERO_MAP_GRANULARITY) {
+    uint32_t shard_offset = p2align(pos, BLUESTORE_ZERO_MAP_SHARD_COVERAGE);
+    auto it = o->zero_map.shards.find(shard_offset);
+    if (it == o->zero_map.shards.end()) {
+      continue;
+    }
+    uint32_t bit = (pos - shard_offset) / BLUESTORE_ZERO_MAP_GRANULARITY;
+    auto& byte = it->second[bit / 8];
+    byte = static_cast<char>(
+      static_cast<unsigned char>(byte) & ~(1u << (bit % 8)));
+    touched.insert(shard_offset);
+  }
+
+  for (auto shard_offset : touched) {
+    auto it = o->zero_map.shards.find(shard_offset);
+    if (it != o->zero_map.shards.end() && zero_map_shard_is_empty(it->second)) {
+      o->zero_map.shards.erase(it);
+    }
+  }
+  o->zero_map.dirty = true;
+}
+
+bool BlueStore::_zero_map_range_is_zero(
+  OnodeRef& o,
+  uint64_t offset,
+  size_t length)
+{
+  if (length == 0) {
+    return true;
+  }
+  if (!o->zero_map.loaded && o->onode.zero_map_shards.empty()) {
+    return false;
+  }
+
+  const uint64_t granularity = BLUESTORE_ZERO_MAP_GRANULARITY;
+  uint64_t start = p2align(offset, granularity);
+  uint64_t end = p2roundup(offset + length, granularity);
+  for (uint64_t pos = start; pos < end; pos += granularity) {
+    if (!_zero_map_test(o, pos)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool BlueStore::_zero_map_test(OnodeRef& o, uint64_t offset)
+{
+  if (!o->zero_map.loaded && o->onode.zero_map_shards.empty()) {
+    return false;
+  }
+
+  _zero_map_load(o);
+  uint32_t shard_offset = p2align(offset, BLUESTORE_ZERO_MAP_SHARD_COVERAGE);
+  auto it = o->zero_map.shards.find(shard_offset);
+  if (it == o->zero_map.shards.end()) {
+    return false;
+  }
+
+  uint32_t bit = (offset - shard_offset) / BLUESTORE_ZERO_MAP_GRANULARITY;
+  return (static_cast<unsigned char>(it->second[bit / 8]) &
+	  (1u << (bit % 8))) != 0;
+}
+
+void BlueStore::_zero_map_copy(
+  OnodeRef& src,
+  uint64_t srcoff,
+  OnodeRef& dst,
+  uint64_t dstoff,
+  size_t length)
+{
+  if (length == 0) {
+    return;
+  }
+  if (!src->zero_map.loaded && src->onode.zero_map_shards.empty()) {
+    return;
+  }
+
+  const uint64_t granularity = BLUESTORE_ZERO_MAP_GRANULARITY;
+  uint64_t start = p2roundup(dstoff, granularity);
+  uint64_t end = p2align(dstoff + length, granularity);
+  if (start >= end) {
+    return;
+  }
+
+  _zero_map_load(src);
+
+  uint64_t run_start = 0;
+  uint64_t run_length = 0;
+  for (uint64_t dst_pos = start; dst_pos < end; dst_pos += granularity) {
+    uint64_t src_pos = srcoff + (dst_pos - dstoff);
+    if (_zero_map_range_is_zero(src, src_pos, granularity)) {
+      if (run_length == 0) {
+        run_start = dst_pos;
+      }
+      run_length += granularity;
+      continue;
+    }
+
+    if (run_length != 0) {
+      _zero_map_set(dst, run_start, run_length);
+      run_length = 0;
+    }
+  }
+
+  if (run_length != 0) {
+    _zero_map_set(dst, run_start, run_length);
+  }
+}
+
+void BlueStore::_zero_map_expand_write(
+  OnodeRef& o,
+  uint64_t *offset,
+  uint64_t *length,
+  bufferlist *bl)
+{
+  ceph_assert(offset);
+  ceph_assert(length);
+  ceph_assert(bl);
+
+  if (*length == 0) {
+    return;
+  }
+  if (!o->zero_map.loaded && o->onode.zero_map_shards.empty()) {
+    return;
+  }
+
+  const uint64_t granularity = BLUESTORE_ZERO_MAP_GRANULARITY;
+  uint64_t start = *offset;
+  uint64_t end = start + *length;
+  bool expanded = false;
+
+  uint64_t front_granule = p2align(start, granularity);
+  if (start != front_granule &&
+      front_granule + granularity <= o->onode.size &&
+      _zero_map_test(o, front_granule)) {
+    bufferlist padded;
+    uint64_t front_pad = start - front_granule;
+    padded.append_zero(front_pad);
+    padded.claim_append(*bl);
+    bl->swap(padded);
+    start = front_granule;
+    expanded = true;
+  }
+
+  uint64_t tail_granule_end = p2roundup(end, granularity);
+  if (end != tail_granule_end &&
+      tail_granule_end <= o->onode.size) {
+    uint64_t tail_granule = p2align(end - 1, granularity);
+    if (_zero_map_test(o, tail_granule)) {
+      bl->append_zero(tail_granule_end - end);
+      end = tail_granule_end;
+      expanded = true;
+    }
+  }
+
+  if (expanded) {
+    *offset = start;
+    *length = end - start;
+    ldout(cct, 20) << __func__ << " expanded partial overwrite to 0x"
+                   << std::hex << *offset << "~" << *length
+                   << std::dec << " for " << o->oid << dendl;
+  }
+}
+
+void BlueStore::_zero_map_flush(OnodeRef& o, KeyValueDB::Transaction t)
+{
+  if (!o->zero_map.dirty) {
+    return;
+  }
+
+  string key;
+  std::set<uint32_t> old_offsets;
+  std::set<uint32_t> new_offsets;
+  for (const auto& shard_info : o->onode.zero_map_shards) {
+    old_offsets.insert(shard_info.offset);
+  }
+
+  o->onode.zero_map_shards.clear();
+  o->onode.zero_map_granularity = 0;
+  o->onode.zero_map_flags = 0;
+  for (auto it = o->zero_map.shards.begin(); it != o->zero_map.shards.end();) {
+    if (zero_map_shard_is_empty(it->second)) {
+      it = o->zero_map.shards.erase(it);
+      continue;
+    }
+
+    get_zero_map_key(o->onode.nid, it->first, &key);
+    bufferlist bl;
+    bl.append(it->second);
+    t->set(PREFIX_ZERO_MAP, key, bl);
+
+    bluestore_zero_map_shard_info_t info;
+    info.offset = it->first;
+    info.bytes = it->second.size();
+    o->onode.zero_map_shards.push_back(info);
+    new_offsets.insert(it->first);
+    ++it;
+  }
+
+  for (auto shard_offset : old_offsets) {
+    if (new_offsets.count(shard_offset) == 0) {
+      get_zero_map_key(o->onode.nid, shard_offset, &key);
+      t->rmkey(PREFIX_ZERO_MAP, key);
+    }
+  }
+
+  if (!o->onode.zero_map_shards.empty()) {
+    o->onode.zero_map_granularity = BLUESTORE_ZERO_MAP_GRANULARITY;
+    o->onode.zero_map_flags = 1;
+  }
+  o->zero_map.dirty = false;
+}
+
+void BlueStore::_zero_map_remove(OnodeRef& o, KeyValueDB::Transaction t)
+{
+  string key;
+  std::set<uint32_t> offsets;
+  for (const auto& shard_info : o->onode.zero_map_shards) {
+    offsets.insert(shard_info.offset);
+  }
+  if (o->zero_map.loaded) {
+    for (const auto& [shard_offset, shard] : o->zero_map.shards) {
+      offsets.insert(shard_offset);
+    }
+  }
+
+  for (auto shard_offset : offsets) {
+    get_zero_map_key(o->onode.nid, shard_offset, &key);
+    t->rmkey(PREFIX_ZERO_MAP, key);
+  }
+
+  o->zero_map.shards.clear();
+  o->zero_map.loaded = true;
+  o->zero_map.dirty = false;
+  o->onode.zero_map_shards.clear();
+  o->onode.zero_map_granularity = 0;
+  o->onode.zero_map_flags = 0;
 }
 
 void BlueStore::Onode::rewrite_omap_key(const string& old, string *out)
@@ -11419,7 +11746,8 @@ int BlueStore::_do_read(
   size_t length,
   bufferlist& bl,
   uint32_t op_flags,
-  uint64_t retry_count)
+  uint64_t retry_count,
+  bool bypass_zero_map)
 {
   FUNCTRACE(cct);
   int r = 0;
@@ -11449,6 +11777,39 @@ int BlueStore::_do_read(
 
   if (offset + length > o->onode.size) {
     length = o->onode.size - offset;
+  }
+
+  if (!bypass_zero_map &&
+      (!o->onode.zero_map_shards.empty() ||
+       (o->zero_map.loaded && !o->zero_map.shards.empty()))) {
+    uint64_t end = offset + length;
+    uint64_t pos = offset;
+    while (pos < end) {
+      bool zeroed = _zero_map_test(o, pos);
+      uint64_t seg_end = std::min<uint64_t>(
+	end, ((pos / BLUESTORE_ZERO_MAP_GRANULARITY) + 1) *
+	  BLUESTORE_ZERO_MAP_GRANULARITY);
+      while (seg_end < end && _zero_map_test(o, seg_end) == zeroed) {
+	seg_end = std::min<uint64_t>(
+	  end, ((seg_end / BLUESTORE_ZERO_MAP_GRANULARITY) + 1) *
+	    BLUESTORE_ZERO_MAP_GRANULARITY);
+      }
+
+      if (zeroed) {
+	bl.append_zero(seg_end - pos);
+      } else {
+	bufferlist data_bl;
+	int r = _do_read(c, o, pos, seg_end - pos, data_bl, op_flags,
+			 retry_count, true);
+	if (r < 0) {
+	  return r;
+	}
+	ceph_assert((uint64_t)r == seg_end - pos);
+	bl.claim_append(data_bl);
+      }
+      pos = seg_end;
+    }
+    return bl.length();
   }
 
   auto start = mono_clock::now();
@@ -11518,7 +11879,8 @@ int BlueStore::_do_read(
     if (retry_count >= cct->_conf->bluestore_retry_disk_reads) {
       return -EIO;
     }
-    return _do_read(c, o, offset, length, bl, op_flags, retry_count + 1);
+    return _do_read(c, o, offset, length, bl, op_flags, retry_count + 1,
+		    bypass_zero_map);
   }
   r = bl.length();
   if (retry_count) {
@@ -13035,6 +13397,7 @@ void BlueStore::_txc_write_nodes(TransContext *txc, KeyValueDB::Transaction t)
 
   // finalize onodes
   for (auto o : txc->onodes) {
+    _zero_map_flush(o, t);
     _record_onode(o, t);
     o->flushing_count++;
   }
@@ -16413,6 +16776,7 @@ int BlueStore::_do_write(
     return 0;
   }
 
+  _zero_map_expand_write(o, &offset, &length, &bl);
   uint64_t end = offset + length;
 
   GarbageCollector gc(c->store->cct);
@@ -16470,6 +16834,7 @@ int BlueStore::_do_write(
     dout(20)<<__func__<<" gc range is " << std::hex << dirty_start
 	    << "~" << dirty_end - dirty_start << std::dec << dendl;
   }
+  _zero_map_clear(o, offset, length);
   o->extent_map.compress_extent_map(dirty_start, dirty_end - dirty_start);
   o->extent_map.dirty_range(dirty_start, dirty_end - dirty_start);
 
@@ -16541,6 +16906,7 @@ int BlueStore::_do_zero(TransContext *txc,
   o->extent_map.punch_hole(c, offset, length, &wctx.old_extents);
   o->extent_map.dirty_range(offset, length);
   _wctx_finish(txc, c, o, &wctx);
+  _zero_map_set(o, offset, length);
 
   if (length > 0 && offset + length > o->onode.size) {
     o->onode.size = offset + length;
@@ -16575,6 +16941,7 @@ void BlueStore::_do_truncate(
     o->extent_map.dirty_range(offset, length);
 
     _wctx_finish(txc, c, o, &wctx, maybe_unshared_blobs);
+    _zero_map_clear(o, offset, length);
 
     // if we have shards past EOF, ask for a reshard
     if (!o->onode.extent_map_shards.empty() &&
@@ -16640,6 +17007,7 @@ int BlueStore::_do_remove(
     o->flush();
     _do_omap_clear(txc, o);
   }
+  _zero_map_remove(o, txc->t);
   o->exists = false;
   string key;
   for (auto &s : o->extent_map.shards) {
@@ -17153,6 +17521,8 @@ int BlueStore::_do_clone_range(
   _dump_onode<30>(cct, *newo);
 
   oldo->extent_map.dup(this, txc, c, oldo, newo, srcoff, length, dstoff);
+  _zero_map_clear(newo, dstoff, length);
+  _zero_map_copy(oldo, srcoff, newo, dstoff, length);
 
 #ifdef HAVE_LIBZBD
   if (bdev->is_smr()) {

@@ -1207,6 +1207,11 @@ public:
                               /// (it can be pinned and hence physically out
                               /// of it at the moment though)
     ExtentMap extent_map;
+    struct ZeroMap {
+      bool loaded = false;
+      bool dirty = false;
+      std::map<uint32_t, std::string> shards;
+    } zero_map;
 
     // track txc's that have not been committed to kv store (and whose
     // effects cannot be read via the kvdb read methods)
@@ -3110,6 +3115,18 @@ private:
     bool* csum_error,
     ceph::buffer::list& bl);
 
+  void _zero_map_load(OnodeRef& o);
+  void _zero_map_set(OnodeRef& o, uint64_t offset, size_t length);
+  void _zero_map_clear(OnodeRef& o, uint64_t offset, size_t length);
+  bool _zero_map_range_is_zero(OnodeRef& o, uint64_t offset, size_t length);
+  bool _zero_map_test(OnodeRef& o, uint64_t offset);
+  void _zero_map_copy(OnodeRef& src, uint64_t srcoff,
+                      OnodeRef& dst, uint64_t dstoff, size_t length);
+  void _zero_map_expand_write(OnodeRef& o, uint64_t *offset, uint64_t *length,
+                              ceph::buffer::list *bl);
+  void _zero_map_flush(OnodeRef& o, KeyValueDB::Transaction t);
+  void _zero_map_remove(OnodeRef& o, KeyValueDB::Transaction t);
+
   int _do_read(
     Collection *c,
     OnodeRef& o,
@@ -3117,7 +3134,8 @@ private:
     size_t len,
     ceph::buffer::list& bl,
     uint32_t op_flags = 0,
-    uint64_t retry_count = 0);
+    uint64_t retry_count = 0,
+    bool bypass_zero_map = false);
 
   int _do_readv(
     Collection *c,

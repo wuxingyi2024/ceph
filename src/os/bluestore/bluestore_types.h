@@ -240,6 +240,19 @@ static inline bool operator!=(const bluestore_extent_ref_map_t& l,
   return !(l == r);
 }
 
+struct bluestore_zero_map_shard_info_t {
+  uint32_t offset = 0;  ///< logical offset for start of zero-map shard
+  uint32_t bytes = 0;   ///< encoded bytes
+
+  DENC(bluestore_zero_map_shard_info_t, v, p) {
+    denc_varint(v.offset, p);
+    denc_varint(v.bytes, p);
+  }
+
+  void dump(ceph::Formatter *f) const;
+};
+WRITE_CLASS_DENC(bluestore_zero_map_shard_info_t)
+
 /// blob_use_tracker: a set of per-alloc unit ref buckets to track blob usage
 struct bluestore_blob_use_tracker_t {
   // N.B.: There is no need to minimize au_size/num_au
@@ -960,10 +973,13 @@ struct bluestore_onode_t {
   uint32_t expected_object_size = 0;
   uint32_t expected_write_size = 0;
   uint32_t alloc_hint_flags = 0;
+  uint32_t zero_map_granularity = 0;
 
   uint8_t flags = 0;
+  uint8_t zero_map_flags = 0;
 
   std::map<uint32_t, uint64_t> zone_offset_refs;  ///< (zone, offset) refs to this onode
+  std::vector<bluestore_zero_map_shard_info_t> zero_map_shards;
 
   enum {
     FLAG_OMAP = 1,         ///< object may have omap data
@@ -1039,7 +1055,7 @@ struct bluestore_onode_t {
   }
 
   DENC(bluestore_onode_t, v, p) {
-    DENC_START(2, 1, p);
+    DENC_START(3, 1, p);
     denc_varint(v.nid, p);
     denc_varint(v.size, p);
     denc(v.attrs, p);
@@ -1050,6 +1066,11 @@ struct bluestore_onode_t {
     denc_varint(v.alloc_hint_flags, p);
     if (struct_v >= 2) {
       denc(v.zone_offset_refs, p);
+    }
+    if (struct_v >= 3) {
+      denc_varint(v.zero_map_granularity, p);
+      denc(v.zero_map_flags, p);
+      denc(v.zero_map_shards, p);
     }
     DENC_FINISH(p);
   }

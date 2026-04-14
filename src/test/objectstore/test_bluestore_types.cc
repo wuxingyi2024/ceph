@@ -6,7 +6,11 @@
 #include "gtest/gtest.h"
 #include "include/stringify.h"
 #include "common/ceph_time.h"
+#define private public
+#define protected public
 #include "os/bluestore/BlueStore.h"
+#undef protected
+#undef private
 #include "os/bluestore/simple_bitmap.h"
 #include "os/bluestore/AvlAllocator.h"
 #include "common/ceph_argparse.h"
@@ -20,6 +24,22 @@
 #define STRINGIFY(x) _STR(x)
 
 using namespace std;
+
+namespace {
+
+ceph::ref_t<BlueStore::Collection> make_test_collection(BlueStore* store)
+{
+  auto *oc = BlueStore::OnodeCacheShard::create(g_ceph_context, "lru", nullptr);
+  auto *bc = BlueStore::BufferCacheShard::create(g_ceph_context, "lru", nullptr);
+  return ceph::make_ref<BlueStore::Collection>(store, oc, bc, coll_t());
+}
+
+BlueStore::OnodeRef make_test_onode(BlueStore::Collection* coll, const char* key)
+{
+  return BlueStore::OnodeRef(new BlueStore::Onode(coll, ghobject_t(), key));
+}
+
+} // anonymous namespace
 
 TEST(bluestore, sizeof) {
 #define P(t) cout << STRINGIFY(t) << "\t" << sizeof(t) << std::endl
@@ -2333,6 +2353,224 @@ TEST(bluestore_blob_use_tracker_t, mempool_stats_test)
     ASSERT_EQ(allocated_items(), other_items0);
     ASSERT_EQ(allocated_bytes(), other_bytes0);
   }
+}
+
+TEST(bluestore_zero_map, marks_only_fully_covered_granules)
+{
+  BlueStore store(g_ceph_context, "", 4096);
+  auto coll = make_test_collection(&store);
+  auto onode = make_test_onode(coll.get(), "zero-map-onode");
+
+  store._zero_map_set(onode, 1, 8191);
+  ASSERT_TRUE(onode->zero_map.loaded);
+  ASSERT_TRUE(onode->zero_map.dirty);
+  ASSERT_EQ(1u, onode->zero_map.shards.size());
+
+  ASSERT_FALSE(store._zero_map_test(onode, 0));
+  ASSERT_TRUE(store._zero_map_test(onode, 4096));
+  ASSERT_FALSE(store._zero_map_test(onode, 8192));
+
+  store._zero_map_clear(onode, 4097, 1);
+  ASSERT_FALSE(store._zero_map_test(onode, 4096));
+  ASSERT_TRUE(onode->zero_map.shards.empty());
+}
+
+TEST(bluestore_zero_map, expand_partial_write_to_zero_granule)
+{
+  BlueStore store(g_ceph_context, "", 4096);
+  auto coll = make_test_collection(&store);
+  auto onode = make_test_onode(coll.get(), "zero-map-expand-onode");
+
+  onode->onode.size = 8192;
+  store._zero_map_set(onode, 4096, 4096);
+
+  uint64_t offset = 4098;
+  uint64_t length = 2;
+  bufferlist bl;
+  bl.append("CC", 2);
+
+  store._zero_map_expand_write(onode, &offset, &length, &bl);
+
+  ASSERT_EQ(4096u, offset);
+  ASSERT_EQ(4096u, length);
+  ASSERT_EQ(4096u, bl.length());
+
+  const std::string data(bl.c_str(), bl.length());
+  ASSERT_EQ(std::string("\0\0", 2), data.substr(0, 2));
+  ASSERT_EQ("CC", data.substr(2, 2));
+  ASSERT_EQ(std::string(4092, '\0'), data.substr(4));
+}
+
+TEST(bluestore_zero_map, no_expand_without_zero_granule)
+{
+  BlueStore store(g_ceph_context, "", 4096);
+  auto coll = make_test_collection(&store);
+  auto onode = make_test_onode(coll.get(), "zero-map-no-expand-onode");
+
+  uint64_t offset = 4098;
+  uint64_t length = 2;
+  bufferlist bl;
+  bl.append("CC", 2);
+
+  store._zero_map_expand_write(onode, &offset, &length, &bl);
+
+  ASSERT_EQ(4098u, offset);
+  ASSERT_EQ(2u, length);
+  ASSERT_EQ(2u, bl.length());
+  ASSERT_EQ(std::string("CC"), std::string(bl.c_str(), bl.length()));
+}
+
+TEST(bluestore_zero_map, no_expand_past_eof_even_with_zero_granule)
+{
+  BlueStore store(g_ceph_context, "", 4096);
+  auto coll = make_test_collection(&store);
+  auto onode = make_test_onode(coll.get(), "zero-map-no-expand-past-eof-onode");
+
+  onode->onode.size = 4098;
+  store._zero_map_set(onode, 4096, 4096);
+
+  uint64_t offset = 4098;
+  uint64_t length = 2;
+  bufferlist bl;
+  bl.append("CC", 2);
+
+  store._zero_map_expand_write(onode, &offset, &length, &bl);
+
+  ASSERT_EQ(4098u, offset);
+  ASSERT_EQ(2u, length);
+  ASSERT_EQ(2u, bl.length());
+  ASSERT_EQ(std::string("CC"), std::string(bl.c_str(), bl.length()));
+}
+
+TEST(bluestore_zero_map, expand_partial_write_on_both_ends)
+{
+  BlueStore store(g_ceph_context, "", 4096);
+  auto coll = make_test_collection(&store);
+  auto onode = make_test_onode(coll.get(), "zero-map-expand-both-onode");
+
+  onode->onode.size = 12288;
+  store._zero_map_set(onode, 0, 4096);
+  store._zero_map_set(onode, 8192, 4096);
+
+  uint64_t offset = 2;
+  uint64_t length = 8194;
+  bufferlist bl;
+  bl.append(std::string(length, 'D'));
+
+  store._zero_map_expand_write(onode, &offset, &length, &bl);
+
+  ASSERT_EQ(0u, offset);
+  ASSERT_EQ(12288u, length);
+  ASSERT_EQ(12288u, bl.length());
+
+  const std::string data(bl.c_str(), bl.length());
+  ASSERT_EQ(std::string("\0\0", 2), data.substr(0, 2));
+  ASSERT_EQ(std::string(8194, 'D'), data.substr(2, 8194));
+  ASSERT_EQ(std::string(4092, '\0'), data.substr(8196));
+}
+
+TEST(bluestore_zero_map, cross_shard_set_and_clear)
+{
+  constexpr uint64_t granularity = 4096;
+  constexpr uint64_t shard_coverage = granularity * 4096 * 8;
+
+  BlueStore store(g_ceph_context, "", 4096);
+  auto coll = make_test_collection(&store);
+  auto onode = make_test_onode(coll.get(), "zero-map-cross-shard-onode");
+
+  store._zero_map_set(onode, shard_coverage - granularity, granularity * 2);
+
+  ASSERT_EQ(2u, onode->zero_map.shards.size());
+  ASSERT_TRUE(store._zero_map_test(onode, shard_coverage - granularity));
+  ASSERT_TRUE(store._zero_map_test(onode, shard_coverage));
+
+  store._zero_map_clear(onode, shard_coverage, granularity);
+
+  ASSERT_EQ(1u, onode->zero_map.shards.size());
+  ASSERT_TRUE(store._zero_map_test(onode, shard_coverage - granularity));
+  ASSERT_FALSE(store._zero_map_test(onode, shard_coverage));
+}
+
+TEST(bluestore_zero_map, zero_length_set_and_clear_are_noops)
+{
+  BlueStore store(g_ceph_context, "", 4096);
+  auto coll = make_test_collection(&store);
+  auto onode = make_test_onode(coll.get(), "zero-map-zero-length-onode");
+
+  store._zero_map_set(onode, 4096, 0);
+  ASSERT_FALSE(onode->zero_map.loaded);
+  ASSERT_FALSE(onode->zero_map.dirty);
+  ASSERT_TRUE(onode->zero_map.shards.empty());
+
+  store._zero_map_clear(onode, 4096, 0);
+  ASSERT_FALSE(onode->zero_map.loaded);
+  ASSERT_FALSE(onode->zero_map.dirty);
+  ASSERT_TRUE(onode->zero_map.shards.empty());
+}
+
+TEST(bluestore_zero_map, set_smaller_than_one_granule_marks_nothing)
+{
+  BlueStore store(g_ceph_context, "", 4096);
+  auto coll = make_test_collection(&store);
+  auto onode = make_test_onode(coll.get(), "zero-map-sub-granule-onode");
+
+  store._zero_map_set(onode, 1, 4094);
+
+  ASSERT_TRUE(onode->zero_map.loaded);
+  ASSERT_FALSE(onode->zero_map.dirty);
+  ASSERT_TRUE(onode->zero_map.shards.empty());
+  ASSERT_FALSE(store._zero_map_test(onode, 0));
+}
+
+TEST(bluestore_zero_map, clear_one_bit_keeps_neighbors_in_same_shard)
+{
+  constexpr uint64_t granularity = 4096;
+
+  BlueStore store(g_ceph_context, "", 4096);
+  auto coll = make_test_collection(&store);
+  auto onode = make_test_onode(coll.get(), "zero-map-neighbor-onode");
+
+  store._zero_map_set(onode, granularity, granularity * 3);
+
+  ASSERT_EQ(1u, onode->zero_map.shards.size());
+  ASSERT_TRUE(store._zero_map_test(onode, granularity));
+  ASSERT_TRUE(store._zero_map_test(onode, granularity * 2));
+  ASSERT_TRUE(store._zero_map_test(onode, granularity * 3));
+
+  store._zero_map_clear(onode, granularity * 2, granularity);
+
+  ASSERT_EQ(1u, onode->zero_map.shards.size());
+  ASSERT_TRUE(store._zero_map_test(onode, granularity));
+  ASSERT_FALSE(store._zero_map_test(onode, granularity * 2));
+  ASSERT_TRUE(store._zero_map_test(onode, granularity * 3));
+}
+
+TEST(bluestore_onode_t, zero_map_encode_decode)
+{
+  bluestore_onode_t original;
+  original.nid = 1234;
+  original.size = 8192;
+  original.zero_map_granularity = 4096;
+  original.zero_map_flags = 1;
+  original.zero_map_shards.push_back({0, 64});
+  original.zero_map_shards.push_back({65536, 32});
+
+  bufferlist bl;
+  encode(original, bl);
+
+  bluestore_onode_t decoded;
+  auto p = bl.cbegin();
+  decode(decoded, p);
+
+  ASSERT_EQ(original.nid, decoded.nid);
+  ASSERT_EQ(original.size, decoded.size);
+  ASSERT_EQ(original.zero_map_granularity, decoded.zero_map_granularity);
+  ASSERT_EQ(original.zero_map_flags, decoded.zero_map_flags);
+  ASSERT_EQ(original.zero_map_shards.size(), decoded.zero_map_shards.size());
+  ASSERT_EQ(original.zero_map_shards[0].offset, decoded.zero_map_shards[0].offset);
+  ASSERT_EQ(original.zero_map_shards[0].bytes, decoded.zero_map_shards[0].bytes);
+  ASSERT_EQ(original.zero_map_shards[1].offset, decoded.zero_map_shards[1].offset);
+  ASSERT_EQ(original.zero_map_shards[1].bytes, decoded.zero_map_shards[1].bytes);
 }
 
 int main(int argc, char **argv) {

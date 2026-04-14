@@ -474,6 +474,184 @@ TEST_F(LibRadosIoPP, CrcZeroWrite) {
   ASSERT_EQ(0, ioctx.operate("foo", &read, &bl));
 }
 
+TEST_F(LibRadosIoPP, ZeroPreservesSizeAndPartialOverwritePP) {
+  const std::string oid = "zero-map-regression";
+  const std::string payload(8192, 'A');
+
+  bufferlist write_bl;
+  write_bl.append(payload);
+  ASSERT_EQ(0, ioctx.write_full(oid, write_bl));
+
+  uint64_t size = 0;
+  time_t mtime = 0;
+  ASSERT_EQ(0, ioctx.stat(oid, &size, &mtime));
+  ASSERT_EQ(8192u, size);
+
+  ObjectWriteOperation zero_op;
+  zero_op.zero(0, 8192);
+  ASSERT_EQ(0, ioctx.operate(oid, &zero_op));
+
+  ASSERT_EQ(0, ioctx.stat(oid, &size, &mtime));
+  ASSERT_EQ(8192u, size);
+
+  bufferlist zero_read_bl;
+  ASSERT_EQ(8192, ioctx.read(oid, zero_read_bl, 8192, 0));
+  ASSERT_EQ(8192u, zero_read_bl.length());
+  ASSERT_TRUE(std::string(zero_read_bl.c_str(), zero_read_bl.length()) ==
+              std::string(8192, '\0'));
+
+  ObjectWriteOperation patch_op;
+  bufferlist patch_bl;
+  patch_bl.append("BBBB", 4);
+  patch_op.write(4096, patch_bl);
+  ASSERT_EQ(0, ioctx.operate(oid, &patch_op));
+
+  ASSERT_EQ(0, ioctx.stat(oid, &size, &mtime));
+  ASSERT_EQ(8192u, size);
+
+  bufferlist final_read_bl;
+  ASSERT_EQ(8192, ioctx.read(oid, final_read_bl, 8192, 0));
+  ASSERT_EQ(8192u, final_read_bl.length());
+
+  const std::string final_data(final_read_bl.c_str(), final_read_bl.length());
+  ASSERT_EQ(std::string(4096, '\0'), final_data.substr(0, 4096));
+  ASSERT_EQ("BBBB", final_data.substr(4096, 4));
+  ASSERT_EQ(std::string(8192 - 4100, '\0'), final_data.substr(4100));
+
+  ASSERT_EQ(0, ioctx.remove(oid));
+}
+
+TEST_F(LibRadosIoPP, ZeroThenTruncatePreservesVisibleZerosPP) {
+  const std::string oid = "zero-map-truncate";
+  const std::string payload(8192, 'A');
+
+  bufferlist write_bl;
+  write_bl.append(payload);
+  ASSERT_EQ(0, ioctx.write_full(oid, write_bl));
+
+  ObjectWriteOperation zero_op;
+  zero_op.zero(0, 8192);
+  ASSERT_EQ(0, ioctx.operate(oid, &zero_op));
+
+  ObjectWriteOperation truncate_op;
+  truncate_op.truncate(4096);
+  ASSERT_EQ(0, ioctx.operate(oid, &truncate_op));
+
+  uint64_t size = 0;
+  time_t mtime = 0;
+  ASSERT_EQ(0, ioctx.stat(oid, &size, &mtime));
+  ASSERT_EQ(4096u, size);
+
+  bufferlist read_bl;
+  ASSERT_EQ(4096, ioctx.read(oid, read_bl, 4096, 0));
+  ASSERT_EQ(4096u, read_bl.length());
+  ASSERT_EQ(std::string(4096, '\0'),
+            std::string(read_bl.c_str(), read_bl.length()));
+
+  ASSERT_EQ(0, ioctx.remove(oid));
+}
+
+TEST_F(LibRadosIoPP, ZeroThenTruncateWriteDoesNotRegrowObjectPP) {
+  const std::string oid = "zero-map-truncate-write";
+  const std::string payload(8192, 'A');
+
+  bufferlist write_bl;
+  write_bl.append(payload);
+  ASSERT_EQ(0, ioctx.write_full(oid, write_bl));
+
+  ObjectWriteOperation zero_op;
+  zero_op.zero(0, 8192);
+  ASSERT_EQ(0, ioctx.operate(oid, &zero_op));
+
+  ObjectWriteOperation truncate_op;
+  truncate_op.truncate(4);
+  ASSERT_EQ(0, ioctx.operate(oid, &truncate_op));
+
+  ObjectWriteOperation patch_op;
+  bufferlist patch_bl;
+  patch_bl.append("WXYZ", 4);
+  patch_op.write(0, patch_bl);
+  ASSERT_EQ(0, ioctx.operate(oid, &patch_op));
+
+  uint64_t size = 0;
+  time_t mtime = 0;
+  ASSERT_EQ(0, ioctx.stat(oid, &size, &mtime));
+  ASSERT_EQ(4u, size);
+
+  bufferlist read_bl;
+  ASSERT_EQ(4, ioctx.read(oid, read_bl, 4, 0));
+  ASSERT_EQ(4u, read_bl.length());
+  ASSERT_EQ(std::string("WXYZ"), std::string(read_bl.c_str(), read_bl.length()));
+
+  ASSERT_EQ(0, ioctx.remove(oid));
+}
+
+TEST_F(LibRadosIoPP, ZeroThenTruncateWriteFullDoesNotRegrowObjectPP) {
+  const std::string oid = "zero-map-truncate-writefull";
+  const std::string payload(8192, 'A');
+
+  bufferlist write_bl;
+  write_bl.append(payload);
+  ASSERT_EQ(0, ioctx.write_full(oid, write_bl));
+
+  ObjectWriteOperation zero_op;
+  zero_op.zero(0, 8192);
+  ASSERT_EQ(0, ioctx.operate(oid, &zero_op));
+
+  ObjectWriteOperation truncate_op;
+  truncate_op.truncate(4096);
+  ASSERT_EQ(0, ioctx.operate(oid, &truncate_op));
+
+  bufferlist new_bl;
+  new_bl.append("WXYZ", 4);
+  ASSERT_EQ(0, ioctx.write_full(oid, new_bl));
+
+  uint64_t size = 0;
+  time_t mtime = 0;
+  ASSERT_EQ(0, ioctx.stat(oid, &size, &mtime));
+  ASSERT_EQ(4u, size);
+
+  bufferlist read_bl;
+  ASSERT_EQ(4, ioctx.read(oid, read_bl, 4, 0));
+  ASSERT_EQ(4u, read_bl.length());
+  ASSERT_EQ(std::string("WXYZ"), std::string(read_bl.c_str(), read_bl.length()));
+
+  ASSERT_EQ(0, ioctx.remove(oid));
+}
+
+TEST_F(LibRadosIoPP, ZeroRemoveAndRecreateDropsOldZeroStatePP) {
+  const std::string oid = "zero-map-remove-recreate";
+  const std::string payload(8192, 'A');
+
+  bufferlist write_bl;
+  write_bl.append(payload);
+  ASSERT_EQ(0, ioctx.write_full(oid, write_bl));
+
+  ObjectWriteOperation zero_op;
+  zero_op.zero(0, 8192);
+  ASSERT_EQ(0, ioctx.operate(oid, &zero_op));
+
+  ASSERT_EQ(0, ioctx.remove(oid));
+
+  uint64_t size = 0;
+  time_t mtime = 0;
+  ASSERT_EQ(-ENOENT, ioctx.stat(oid, &size, &mtime));
+
+  bufferlist new_bl;
+  new_bl.append("WXYZ", 4);
+  ASSERT_EQ(0, ioctx.write_full(oid, new_bl));
+
+  ASSERT_EQ(0, ioctx.stat(oid, &size, &mtime));
+  ASSERT_EQ(4u, size);
+
+  bufferlist read_bl;
+  ASSERT_EQ(4, ioctx.read(oid, read_bl, 4, 0));
+  ASSERT_EQ(4u, read_bl.length());
+  ASSERT_EQ(std::string("WXYZ"), std::string(read_bl.c_str(), read_bl.length()));
+
+  ASSERT_EQ(0, ioctx.remove(oid));
+}
+
 TEST_F(LibRadosIoECPP, SimpleWritePP) {
   SKIP_IF_CRIMSON();
   char buf[128];

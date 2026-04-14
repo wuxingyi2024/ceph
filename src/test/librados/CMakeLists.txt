@@ -39,6 +39,11 @@ add_executable(ceph_test_rados_api_io_pp
 target_link_libraries(ceph_test_rados_api_io_pp
   librados ${UNITTEST_LIBS} radostest-cxx)
 
+add_executable(ceph_test_rados_zero_map_smoke_pp
+  zero_map_smoke.cc)
+target_link_libraries(ceph_test_rados_zero_map_smoke_pp
+  librados ${UNITTEST_LIBS} radostest-cxx)
+
 add_executable(ceph_test_rados_api_c_write_operations
   c_write_operations.cc)
 target_link_libraries(ceph_test_rados_api_c_write_operations
@@ -162,6 +167,7 @@ install(TARGETS
   ceph_test_rados_api_cmd_pp
   ceph_test_rados_api_io
   ceph_test_rados_api_io_pp
+  ceph_test_rados_zero_map_smoke_pp
   ceph_test_rados_api_list
   ceph_test_rados_api_lock
   ceph_test_rados_api_lock_pp

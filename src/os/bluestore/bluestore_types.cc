@@ -1081,6 +1081,12 @@ ostream& operator<<(ostream& out, const bluestore_shared_blob_t& sb)
 
 // bluestore_onode_t
 
+void bluestore_zero_map_shard_info_t::dump(Formatter *f) const
+{
+  f->dump_unsigned("offset", offset);
+  f->dump_unsigned("bytes", bytes);
+}
+
 void bluestore_onode_t::shard_info::dump(Formatter *f) const
 {
   f->dump_unsigned("offset", offset);
@@ -1114,6 +1120,13 @@ void bluestore_onode_t::dump(Formatter *f) const
   f->dump_unsigned("expected_object_size", expected_object_size);
   f->dump_unsigned("expected_write_size", expected_write_size);
   f->dump_unsigned("alloc_hint_flags", alloc_hint_flags);
+  f->dump_unsigned("zero_map_granularity", zero_map_granularity);
+  f->dump_unsigned("zero_map_flags", zero_map_flags);
+  f->open_array_section("zero_map_shards");
+  for (auto si : zero_map_shards) {
+    f->dump_object("shard", si);
+  }
+  f->close_section();
 }
 
 void bluestore_onode_t::generate_test_instances(list<bluestore_onode_t*>& o)

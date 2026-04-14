@@ -3778,6 +3778,103 @@ TEST_P(StoreTest, SimpleCloneRangeTest) {
 }
 
 #if defined(WITH_BLUESTORE)
+TEST_P(StoreTest, BlueStoreCloneRangePreservesZeroMapMetadata) {
+  if (string(GetParam()) != "bluestore")
+    return;
+
+  int r;
+  coll_t cid;
+  auto ch = store->create_new_collection(cid);
+  {
+    ObjectStore::Transaction t;
+    t.create_collection(cid, 0);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+
+  ghobject_t src(hobject_t(sobject_t("zero-map-src", CEPH_NOSNAP)));
+  src.hobj.pool = -1;
+  ghobject_t dst(hobject_t(sobject_t("zero-map-dst", CEPH_NOSNAP)));
+  dst.hobj.pool = -1;
+  constexpr uint64_t data_len = 8192;
+
+  {
+    bufferlist data;
+    data.append(string(data_len, 'A'));
+
+    ObjectStore::Transaction t;
+    t.write(cid, src, 0, data.length(), data);
+    t.zero(cid, src, 0, data.length());
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+
+  {
+    ObjectStore::Transaction t;
+    t.clone_range(cid, src, dst, 0, data_len, 0);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+
+  EXPECT_EQ(store->umount(), 0);
+  EXPECT_EQ(store->mount(), 0);
+  ch = store->open_collection(cid);
+
+  {
+    auto *bcoll = static_cast<BlueStore::Collection*>(ch.get());
+    std::shared_lock locker{bcoll->lock};
+    auto dst_onode = bcoll->get_onode(dst, false);
+    ASSERT_NE(dst_onode.get(), nullptr);
+    ASSERT_EQ(data_len, dst_onode->onode.size);
+    ASSERT_EQ(1u, dst_onode->onode.zero_map_shards.size());
+    ASSERT_EQ(0u, dst_onode->onode.zero_map_shards.front().offset);
+  }
+
+  {
+    bufferlist patch;
+    patch.append("BBBB", 4);
+
+    ObjectStore::Transaction t;
+    t.write(cid, dst, 0, patch.length(), patch);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+
+  EXPECT_EQ(store->umount(), 0);
+  EXPECT_EQ(store->mount(), 0);
+  ch = store->open_collection(cid);
+
+  {
+    auto *bcoll = static_cast<BlueStore::Collection*>(ch.get());
+    std::shared_lock locker{bcoll->lock};
+    auto dst_onode = bcoll->get_onode(dst, false);
+    ASSERT_NE(dst_onode.get(), nullptr);
+    ASSERT_EQ(data_len, dst_onode->onode.size);
+    ASSERT_EQ(1u, dst_onode->onode.zero_map_shards.size());
+    ASSERT_EQ(0u, dst_onode->onode.zero_map_shards.front().offset);
+  }
+
+  {
+    bufferlist expected;
+    expected.append("BBBB", 4);
+    expected.append_zero(data_len - 4);
+
+    bufferlist actual;
+    r = store->read(ch, dst, 0, data_len, actual);
+    ASSERT_EQ(r, static_cast<int>(data_len));
+    ASSERT_TRUE(bl_eq(expected, actual));
+  }
+
+  {
+    ObjectStore::Transaction t;
+    t.remove(cid, src);
+    t.remove(cid, dst);
+    t.remove_collection(cid);
+    r = queue_transaction(store, ch, std::move(t));
+    ASSERT_EQ(r, 0);
+  }
+}
+
 TEST_P(StoreTest, BlueStoreUnshareBlobTest) {
   if (string(GetParam()) != "bluestore")
     return;
